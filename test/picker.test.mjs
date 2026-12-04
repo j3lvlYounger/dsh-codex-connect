@@ -210,6 +210,7 @@ function loginDialog(replies, openThrows = false) {
     click() { this.listeners.click() }
   }
   const window = {
+    location: {protocol: 'dsh-app:'},
     __ModuleLoader__: {load: reg => { exported = reg.factory(() => ({})) }},
     open(...args) {
       launched.push(args)

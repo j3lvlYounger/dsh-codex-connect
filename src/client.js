@@ -242,6 +242,32 @@ window.__ModuleLoader__.load({
 
       function open(origin, manage = false) {
         if (openDialog) { openDialog.element.focus(); return }
+        // OAuth's callback listener runs on the Host while a Web browser's
+        // localhost belongs to the user. Keep the extension discoverable but
+        // never initiate this unusable flow from remote Web.
+        if (window.location.protocol !== 'dsh-app:') {
+          const element = document.createElement('dialog')
+          element.setAttribute('aria-labelledby', 'dsh-codex-connect-dialog-title')
+          element.style.cssText = 'box-sizing:border-box;width:min(460px,calc(100vw - 32px));padding:20px;border:1px solid var(--dsw-alias-border-l2,#787878);border-radius:12px;background:var(--dsw-alias-bg-layer-2,Canvas);color:var(--dsw-alias-label-primary,CanvasText);font:inherit;box-shadow:0 12px 48px #0006;'
+          const title = document.createElement('h2')
+          title.id = 'dsh-codex-connect-dialog-title'
+          title.textContent = BRAND
+          title.style.cssText = 'font-size:18px;font-weight:650;margin:0 0 12px;'
+          const message = document.createElement('p')
+          message.setAttribute('role', 'status')
+          message.textContent = 'Codex 登录需要本机 OAuth 回调，目前仅支持 DSH Desktop；远程 Web 界面不能安全地完成此登录。'
+          message.style.cssText = 'font:inherit;line-height:1.55;margin:0 0 14px;overflow-wrap:anywhere;'
+          const close = document.createElement('button')
+          close.type = 'button'
+          close.textContent = '关闭'
+          close.style.cssText = buttonStyle
+          close.addEventListener('click', () => element.close())
+          element.append(title, message, close)
+          element.addEventListener('close', () => { element.remove(); if (origin?.isConnected) origin.focus() }, { once: true })
+          document.body.appendChild(element)
+          try { element.showModal() } catch { element.remove() }
+          return
+        }
         const stop = new AbortController()
         const element = document.createElement('dialog')
         element.setAttribute('aria-labelledby', 'dsh-codex-connect-dialog-title')
@@ -409,7 +435,8 @@ window.__ModuleLoader__.load({
     }
 
     function apply(ctx) {
-      if (window.location.protocol !== 'dsh-app:') return
+      // Also mount in the browser surface: the action explains that the
+      // loopback OAuth callback is Desktop-only and cannot work remotely.
       const launcher = makeLauncher()
       function Footer() {
         const marker = useRef(null)

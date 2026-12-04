@@ -75,6 +75,7 @@ test('fresh flow uses OAuth link, activates only after authorization', async () 
     assert.equal((await f.ask('poll',{id:'b'.repeat(32)})).code,'NO_ATTEMPT')
     assert.equal(f.writes.length,0)
     f.complete()
+    await new Promise(resolve => setImmediate(resolve))
     assert.deepEqual(await f.ask('poll',{id:attempt}), {state:'connected'})
     assert.deepEqual(f.writes, [{op:'set',path:['providers','openai-codex'],value:{displayName:LABEL}}])
   } finally { f.connector.dispose() }

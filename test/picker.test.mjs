@@ -196,7 +196,7 @@ test('credential refresh hides cleared state and ignores an older result',async(
 
 const authorize = 'https://auth.openai.com/oauth/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A1455%2Fauth%2Fcallback&response_type=code&code_challenge_method=S256&client_id=test&state=test&code_challenge=test'
 
-function loginDialog(replies, openThrows = false) {
+function loginDialog(replies, openThrows = false, protocol = 'dsh-app:') {
   let exported
   const launched = [], requests = [], timers = new Map()
   class Element {
@@ -210,7 +210,7 @@ function loginDialog(replies, openThrows = false) {
     click() { this.listeners.click() }
   }
   const window = {
-    location: {protocol: 'dsh-app:'},
+    location: {protocol},
     __ModuleLoader__: {load: reg => { exported = reg.factory(() => ({})) }},
     open(...args) {
       launched.push(args)
@@ -233,7 +233,7 @@ function loginDialog(replies, openThrows = false) {
   launcher.open(null, true)
   const [title, status, actions] = body.children[0].children
   return {
-    title, status, actions, launched, requests,
+    title, status, actions, launched, requests, launcher,
     action: label => actions.children.find(node => node.textContent === label),
     settle: () => new Promise(resolve => setImmediate(resolve)),
     tick() { const [token, fn] = timers.entries().next().value; timers.delete(token); fn() },
@@ -254,6 +254,7 @@ test('relogin launches the official browser once and reports success after autho
   dialog.action('重新登录').click()
   await dialog.settle()
   assert.equal(dialog.requests[1].renew, true)
+  assert.equal(dialog.requests[1].method, 'browser')
   assert.deepEqual(dialog.launched, [])
   dialog.tick()
   await dialog.settle()
@@ -293,4 +294,103 @@ test('first login keeps the explicit browser link', async () => {
   assert.equal(dialog.requests[1].renew, false)
   assert.equal(dialog.action('登录 OpenAI').href, authorize)
   assert.equal(dialog.launched.length, 0)
+})
+
+const deviceURL = 'https://auth.openai.com/codex/device'
+test('Web login shows a device code and polls until the Host confirms authorization', async () => {
+  for (const protocol of ['https:', 'http:']) {
+    const dialog = loginDialog([
+      {state:'idle', writable:true},
+      {state:'starting'},
+      {state:'device', url:deviceURL, userCode:'ABCD-12345'},
+      {state:'device', url:deviceURL, userCode:'ABCD-12345'},
+      {state:'connected'},
+    ], false, protocol)
+    await dialog.settle()
+    assert.equal(dialog.status.textContent, '尚未登录 OpenAI。')
+    dialog.action('登录 OpenAI').click()
+    await dialog.settle()
+    assert.equal(dialog.requests[1].method, 'device_code')
+    assert.equal(dialog.requests[1].renew, false)
+    dialog.tick()
+    await dialog.settle()
+    assert.match(dialog.status.textContent, /ABCD-12345/)
+    assert.equal(dialog.action('登录 OpenAI').href, deviceURL)
+    assert.equal(dialog.action('取消登录').textContent, '取消登录')
+    assert.equal(dialog.launched.length, 0)
+    dialog.tick()
+    await dialog.settle()
+    dialog.tick()
+    await dialog.settle()
+    assert.equal(dialog.status.textContent, '登录成功')
+    assert.equal(dialog.action('登录 OpenAI'), undefined)
+  }
+})
+
+test('Web relogin opens only the official device verification page once', async () => {
+  const dialog = loginDialog([
+    {state:'idle', ready:true, writable:true},
+    {state:'device', url:deviceURL, userCode:'ABCD-12345'},
+    {state:'device', url:deviceURL, userCode:'ABCD-12345'},
+  ], false, 'https:')
+  await dialog.settle()
+  dialog.action('重新登录').click()
+  await dialog.settle()
+  assert.equal(dialog.requests[1].method, 'device_code')
+  assert.equal(dialog.requests[1].renew, true)
+  assert.deepEqual(dialog.launched, [[deviceURL, '_blank', 'noopener,noreferrer']])
+  dialog.tick()
+  await dialog.settle()
+  assert.equal(dialog.launched.length, 1)
+})
+
+test('Web rejects malformed device links and codes without opening or showing them', async () => {
+  for (const payload of [
+    {url:deviceURL.replace('auth.openai.com','untrusted.invalid'), userCode:'ABCD-12345'},
+    {url:deviceURL+'?access_token=hidden', userCode:'ABCD-12345'},
+    {url:deviceURL, userCode:'bad\ncode'},
+    {url:deviceURL},
+  ]) {
+    const dialog = loginDialog([{state:'idle', ready:true, writable:true}, {state:'device', ...payload}], false, 'https:')
+    await dialog.settle()
+    dialog.action('重新登录').click()
+    await dialog.settle()
+    assert.equal(dialog.action('登录 OpenAI'), undefined)
+    assert.equal(dialog.launched.length, 0)
+    assert.equal(dialog.status.textContent, '登录地址与预期不符，已停止。')
+  }
+})
+
+test('closing a pending Web login sends cancellation with only its attempt ID', async () => {
+  const dialog = loginDialog([
+    {state:'idle', writable:true},
+    {state:'device', url:deviceURL, userCode:'ABCD-12345'},
+    {state:'cancelled'},
+  ], false, 'https:')
+  await dialog.settle()
+  dialog.action('登录 OpenAI').click()
+  await dialog.settle()
+  dialog.launcher.close()
+  await dialog.settle()
+  assert.deepEqual(dialog.requests[2], {action:'cancel', id:dialog.requests[1].id})
+})
+
+test('Web timeout removes the device code and lets the user retry', async () => {
+  const dialog = loginDialog([
+    {state:'idle', writable:true},
+    {state:'device', url:deviceURL, userCode:'ABCD-12345'},
+    {state:'failed', code:'TIMEOUT'},
+    {state:'idle', writable:true},
+  ], false, 'https:')
+  await dialog.settle()
+  dialog.action('登录 OpenAI').click()
+  await dialog.settle()
+  dialog.tick()
+  await dialog.settle()
+  assert.equal(dialog.status.textContent, '登录超时，请重试。')
+  assert.equal(dialog.action('登录 OpenAI'), undefined)
+  dialog.action('重试').click()
+  await dialog.settle()
+  assert.equal(dialog.status.textContent, '尚未登录 OpenAI。')
+  assert.equal(dialog.action('登录 OpenAI').textContent, '登录 OpenAI')
 })

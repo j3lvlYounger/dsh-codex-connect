@@ -8,6 +8,8 @@ window.__ModuleLoader__.load({
     const LOGIN = '登录 OpenAI'
     const AUTH_KEY = 'llm-pi-ai/openai-codex'
     const PATH = '/api/dsh-codex-connect'
+    const DEVICE_URL = 'https://auth.openai.com/codex/device'
+    const USER_CODE = /^[A-Za-z0-9-]{4,32}$/
     const PINNED = '__dsh_codex_connect__'
     const PICKER = '[id$="-catalog-panel"] > div:first-child > select'
     const EDIT_LABELS = new Set(['编辑', '編輯', 'Edit', '編集', 'Editar', 'Modifier', 'Bearbeiten', 'Редактировать'])
@@ -20,16 +22,19 @@ window.__ModuleLoader__.load({
       CANCELLED: '登录已取消。',
       UNSAFE_AUTH_URL: '登录地址与预期不符，已停止。',
       SIGN_IN_FAILED: '未完成登录。请回到浏览器确认授权，或检查网络后重试。',
+      DEVICE_UNSUPPORTED: '当前 Harness 不支持 Codex 设备码登录，请升级 Harness 后重试。',
+      DEVICE_SIGN_IN_FAILED: '设备码登录未完成。请确认 ChatGPT 安全设置或工作区允许设备码登录，并检查网络后重试。',
       BUSY: '已有 Codex 登录或设置正在进行。',
       RETRY_SAVE: '未能保存模型提供商。可重试使用已有授权。',
       NOT_AUTHORIZED: '尚未授权，请先登录。',
       NO_ATTEMPT: '本次登录已结束，请重新打开连接器。',
-      FORBIDDEN: '无法访问本机连接器。',
+      FORBIDDEN: '无法访问连接器。',
     })
 
-    function officialUrl(raw) {
+    function officialUrl(raw, device = false) {
       try {
         if (typeof raw !== 'string' || raw.length > 4096) return null
+        if (device) return raw === DEVICE_URL ? raw : null
         const u = new URL(raw)
         if (u.origin !== 'https://auth.openai.com' || u.pathname !== '/oauth/authorize'
             || u.username || u.password || u.hash
@@ -242,32 +247,8 @@ window.__ModuleLoader__.load({
 
       function open(origin, manage = false) {
         if (openDialog) { openDialog.element.focus(); return }
-        // OAuth's callback listener runs on the Host while a Web browser's
-        // localhost belongs to the user. Keep the extension discoverable but
-        // never initiate this unusable flow from remote Web.
-        if (window.location.protocol !== 'dsh-app:') {
-          const element = document.createElement('dialog')
-          element.setAttribute('aria-labelledby', 'dsh-codex-connect-dialog-title')
-          element.style.cssText = 'box-sizing:border-box;width:min(460px,calc(100vw - 32px));padding:20px;border:1px solid var(--dsw-alias-border-l2,#787878);border-radius:12px;background:var(--dsw-alias-bg-layer-2,Canvas);color:var(--dsw-alias-label-primary,CanvasText);font:inherit;box-shadow:0 12px 48px #0006;'
-          const title = document.createElement('h2')
-          title.id = 'dsh-codex-connect-dialog-title'
-          title.textContent = BRAND
-          title.style.cssText = 'font-size:18px;font-weight:650;margin:0 0 12px;'
-          const message = document.createElement('p')
-          message.setAttribute('role', 'status')
-          message.textContent = 'Codex 登录需要本机 OAuth 回调，目前仅支持 DSH Desktop；远程 Web 界面不能安全地完成此登录。'
-          message.style.cssText = 'font:inherit;line-height:1.55;margin:0 0 14px;overflow-wrap:anywhere;'
-          const close = document.createElement('button')
-          close.type = 'button'
-          close.textContent = '关闭'
-          close.style.cssText = buttonStyle
-          close.addEventListener('click', () => element.close())
-          element.append(title, message, close)
-          element.addEventListener('close', () => { element.remove(); if (origin?.isConnected) origin.focus() }, { once: true })
-          document.body.appendChild(element)
-          try { element.showModal() } catch { element.remove() }
-          return
-        }
+        // A Web browser's localhost is not the Host; device login needs no callback relay.
+        const method = window.location.protocol === 'dsh-app:' ? 'browser' : 'device_code'
         const stop = new AbortController()
         const element = document.createElement('dialog')
         element.setAttribute('aria-labelledby', 'dsh-codex-connect-dialog-title')
@@ -323,11 +304,11 @@ window.__ModuleLoader__.load({
 
         function render(result) {
           if (closed) return
-          const key = JSON.stringify([result.state, result.url, result.code, result.authorized, result.ready, result.writable])
+          const key = JSON.stringify([result.state, result.url, result.userCode, result.code, result.authorized, result.ready, result.writable])
           if (key === signature) return
           signature = key
           clearActions()
-          closeButton.textContent = ['starting','browser'].includes(result.state) ? '取消登录' : '关闭'
+          closeButton.textContent = ['starting','browser','device'].includes(result.state) ? '取消登录' : '关闭'
           switch (result.state) {
             case 'idle':
               if (result.ready) {
@@ -344,10 +325,17 @@ window.__ModuleLoader__.load({
             case 'starting':
               status.textContent = '正在准备登录…'
               break
-            case 'browser': {
-              status.textContent = '请在浏览器登录并授权'
-              const url = officialUrl(result.url)
-              if (!url) break
+            case 'browser':
+            case 'device': {
+              const device = result.state === 'device'
+              const url = officialUrl(result.url, device)
+              if (!url || (device && (typeof result.userCode !== 'string' || !USER_CODE.test(result.userCode)))) {
+                status.textContent = labels.UNSAFE_AUTH_URL
+                break
+              }
+              status.textContent = device
+                ? '请打开 OpenAI 授权页，输入设备码：' + result.userCode + '。完成授权后将自动登录。'
+                : '请在浏览器登录并授权'
               const openLink = document.createElement('a')
               openLink.href = url
               openLink.target = '_blank'
@@ -392,7 +380,7 @@ window.__ModuleLoader__.load({
         function handleAttempt(result) {
           if (closed) return
           render(result)
-          if (['starting','browser','saving'].includes(result.state)) {
+          if (['starting','browser','device','saving'].includes(result.state)) {
             timeoutId = setTimeout(() => { void poll() }, 850)
           } else attemptId = undefined
         }
@@ -414,7 +402,7 @@ window.__ModuleLoader__.load({
           render({ state: 'starting' })
           const bytes = crypto.getRandomValues(new Uint8Array(16))
           attemptId = Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('')
-          try { handleAttempt(await send({ action: 'start', id: attemptId, renew }, stop.signal)) }
+          try { handleAttempt(await send({ action: 'start', id: attemptId, renew, method }, stop.signal)) }
           catch {
             if (closed) return
             const id = attemptId
@@ -435,8 +423,6 @@ window.__ModuleLoader__.load({
     }
 
     function apply(ctx) {
-      // Also mount in the browser surface: the action explains that the
-      // loopback OAuth callback is Desktop-only and cannot work remotely.
       const launcher = makeLauncher()
       function Footer() {
         const marker = useRef(null)

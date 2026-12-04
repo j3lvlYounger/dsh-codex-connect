@@ -10,6 +10,8 @@ const KEY = NS + '/' + PROVIDER
 const LABEL = '『羊先生』Codex'
 const OFFICIAL = 'https://chatgpt.com/backend-api'
 const CALLBACK = 'http://localhost:1455/auth/callback'
+const DEVICE_URL = 'https://auth.openai.com/codex/device'
+const USER_CODE = /^[A-Za-z0-9-]{4,32}$/
 const LOGIN_LIMIT = 10 * 60_000
 const ID = /^[0-9a-f]{32}$/
 const noHeaders = h => h === undefined || (h !== null && typeof h === 'object' && Object.keys(h).length === 0)
@@ -131,20 +133,24 @@ export function createConnector(ctx, options = {}) {
     }
   }
 
-  const busy = () => active && ['starting', 'browser', 'saving'].includes(active.state)
+  const busy = () => active && ['starting', 'browser', 'device', 'saving'].includes(active.state)
   function preview(attempt) {
     if (attempt.state === 'browser') return { state: attempt.state, url: attempt.url }
+    if (attempt.state === 'device') return { state: attempt.state, url: attempt.url, userCode: attempt.userCode }
     return { state: attempt.state, ...(attempt.code ? { code: attempt.code } : {}) }
   }
 
   function abortAttempt(attempt, code) {
     attempt.code = code
     attempt.url = undefined
+    attempt.userCode = undefined
     attempt.controller.abort()
   }
 
   async function login(attempt, renew) {
     const signal = attempt.controller.signal
+    const device = attempt.method === 'device_code'
+    const failed = device ? 'DEVICE_SIGN_IN_FAILED' : 'SIGN_IN_FAILED'
     try {
       settingsState()
       if (!ctx.settings.writable) throw new Refusal('READ_ONLY')
@@ -155,8 +161,10 @@ export function createConnector(ctx, options = {}) {
         attempt.state = 'connected'
         return
       }
-      const host = process.env.PI_OAUTH_CALLBACK_HOST
-      if ((host && host !== '127.0.0.1') || !await canListen()) throw new Refusal('CALLBACK_UNAVAILABLE')
+      if (!device) {
+        const host = process.env.PI_OAUTH_CALLBACK_HOST
+        if ((host && host !== '127.0.0.1') || !await canListen()) throw new Refusal('CALLBACK_UNAVAILABLE')
+      }
       signal.throwIfAborted()
       settingsState()
       const result = await ctx.authorization.begin({
@@ -166,6 +174,16 @@ export function createConnector(ctx, options = {}) {
         interaction: {
           notify(notice) {
             if (signal.aborted || !notice.url) return
+            if (device) {
+              if (notice.url !== DEVICE_URL || typeof notice.code !== 'string' || !USER_CODE.test(notice.code)) {
+                abortAttempt(attempt, 'UNSAFE_AUTH_URL')
+                return
+              }
+              attempt.url = DEVICE_URL
+              attempt.userCode = notice.code
+              attempt.state = 'device'
+              return
+            }
             const url = validateAuthUrl(notice.url)
             if (!url) { abortAttempt(attempt, 'UNSAFE_AUTH_URL'); return }
             attempt.url = url
@@ -173,9 +191,11 @@ export function createConnector(ctx, options = {}) {
           },
           prompt(prompt) {
             if (signal.aborted) return Promise.reject(signal.reason)
-            if (prompt.kind === 'select' && prompt.options.some(choice => choice.id === 'browser')) {
-              return Promise.resolve('browser')
+            if (prompt.kind === 'select') {
+              if (prompt.options.some(choice => choice.id === attempt.method)) return Promise.resolve(attempt.method)
+              return Promise.reject(new Refusal(device ? 'DEVICE_UNSUPPORTED' : 'UNSUPPORTED'))
             }
+            if (device) return Promise.reject(new Refusal('DEVICE_UNSUPPORTED'))
             if (prompt.kind !== 'text') return Promise.reject(new Refusal('UNSUPPORTED'))
             // The official local callback is the only completion path. Never
             // accept a pasted URL, authorization code, token, or password.
@@ -186,7 +206,7 @@ export function createConnector(ctx, options = {}) {
       attempt.url = undefined
       if (signal.aborted || result.status !== 'authorized') {
         attempt.state = attempt.code === 'CANCELLED' ? 'cancelled' : 'failed'
-        attempt.code ??= 'SIGN_IN_FAILED'
+        attempt.code ??= failed
         return
       }
       attempt.state = 'saving'
@@ -194,9 +214,10 @@ export function createConnector(ctx, options = {}) {
       attempt.state = 'connected'
     } catch (error) {
       attempt.state = attempt.code === 'CANCELLED' ? 'cancelled' : 'failed'
-      attempt.code ??= error instanceof Refusal ? error.code : error?.code === 'ALREADY_IN_FLIGHT' ? 'BUSY' : 'SIGN_IN_FAILED'
+      attempt.code ??= error instanceof Refusal ? error.code : error?.code === 'ALREADY_IN_FLIGHT' ? 'BUSY' : failed
     } finally {
       attempt.url = undefined
+      attempt.userCode = undefined
       clearTimeout(attempt.timer)
     }
   }
@@ -227,15 +248,18 @@ export function createConnector(ctx, options = {}) {
         return json({ state: 'failed', code: 'BAD_REQUEST' }, 400)
       }
       if (input.action === 'start') {
+        if (input.method !== undefined && !['browser', 'device_code'].includes(input.method)) {
+          return json({ state: 'failed', code: 'BAD_REQUEST' }, 400)
+        }
         if (busy() || savingExisting) throw new Refusal('BUSY')
-        const attempt = { id: input.id, state: 'starting', controller: new AbortController() }
+        const attempt = { id: input.id, method: input.method ?? 'browser', state: 'starting', controller: new AbortController() }
         active = attempt
         attempt.timer = setTimeout(() => abortAttempt(attempt, 'TIMEOUT'), timeout)
         void login(attempt, input.renew === true)
         return json(preview(attempt))
       }
       if (!active || active.id !== input.id) return json({ state: 'failed', code: 'NO_ATTEMPT' })
-      if (input.action === 'cancel' && ['starting', 'browser'].includes(active.state)) abortAttempt(active, 'CANCELLED')
+      if (input.action === 'cancel' && ['starting', 'browser', 'device'].includes(active.state)) abortAttempt(active, 'CANCELLED')
       return json(preview(active))
     } catch (error) {
       return json({ state: 'failed', code: error instanceof Refusal ? error.code : 'UNAVAILABLE' })
@@ -243,10 +267,10 @@ export function createConnector(ctx, options = {}) {
   }
 
   function onSettingsChanged(namespace) {
-    if (namespace !== NS || !active || !['starting', 'browser'].includes(active.state)) return
+    if (namespace !== NS || !active || !['starting', 'browser', 'device'].includes(active.state)) return
     const attempt = active
     queueMicrotask(() => {
-      if (active !== attempt || attempt.controller.signal.aborted || !['starting','browser'].includes(attempt.state)) return
+      if (active !== attempt || attempt.controller.signal.aborted || !['starting','browser','device'].includes(attempt.state)) return
       try { settingsState() } catch (error) { abortAttempt(attempt, error instanceof Refusal ? error.code : 'UNAVAILABLE') }
     })
   }
@@ -265,7 +289,8 @@ export function apply(ctx) {
   // Connection applies Host/Origin checks, authenticated browser credentials,
   // and owner-only exact-route policy before our handler. Never use the bare
   // webServer registry for an authorization surface.
-  if (ctx.get('profileContext')?.name !== 'desktop' || ctx.connection.allowsRemoteAuthorities) return
+  const profile = ctx.get('profileContext')?.name
+  if (profile !== 'desktop' && profile !== 'web') return
   ctx.effect(() => {
     const api = createConnector(ctx)
     const off = ctx.connection.fetch.register({ path: PATH, methods: ['POST'], requestBody: 'buffered', fetch: api.fetch })
@@ -275,5 +300,5 @@ export function apply(ctx) {
       removeListener()
       await off()
     }
-  }, 'dsh-codex-connect: authenticated desktop authorization')
+  }, 'dsh-codex-connect: authenticated owner authorization')
 }
